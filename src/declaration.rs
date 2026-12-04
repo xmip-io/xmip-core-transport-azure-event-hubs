@@ -8,7 +8,7 @@ use xcore::settings::{Applies, Kind, Presence, Setting, Settings};
 /// `https://<ns>.servicebus.windows.net`. The shared access policy is the
 /// `key_name` setting, and its key the Location's `secret`, a password
 /// secret the Administration Database keeps, never a setting
-/// (`Configured::secured_by`).
+/// (`Configured::presenting`).
 pub const SETTINGS: &Settings = &Settings {
     technology: env!("CARGO_PKG_NAME"),
     settings: &[

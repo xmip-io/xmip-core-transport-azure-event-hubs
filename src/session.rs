@@ -2,23 +2,29 @@
 //! what a test or the System Tests put on loopback.
 //!
 //! Not Event Hubs. One session holds the events sent to every hub it is
-//! asked about in memory, by partition, verifies every request's token
-//! against one policy, and answers the one call the way the service does
-//! — 201 for an event, the XML error with its subcode. A hub here opens
-//! with [`PARTITIONS`] partitions as a new hub does; an event sent to the
-//! hub rather than to a partition is dealt round them in turn, which is
-//! what the service does where no partition key is given.
+//! asked about in memory, by partition, admits every request through the
+//! [`Admit`] it is handed — the Shared Access Signature's module behind
+//! the gates, where the build links it — and answers the one call the way
+//! the service does — 201 for an event, the XML error with its subcode,
+//! the mechanism's where it refused. It checks no token itself
+//! (`azure::signing::admitted`); until 2026-12-04 it verified one with
+//! `azure::sas`. A hub here opens with [`PARTITIONS`] partitions as a new
+//! hub does; an event sent to the hub rather than to a partition is dealt
+//! round them in turn, which is what the service does where no partition
+//! key is given. The namespace an event's origin names is the one the
+//! request's `Host` reaches.
 
 use std::collections::BTreeMap;
 use std::net::TcpListener;
+use std::sync::Arc;
 use std::time::Duration;
 
 use transport::Taken;
+use transport::admit::Admit;
 use transport::error::Result;
 
 use crate::ceiling;
 use azure::namespace::{self, subcode};
-use azure::sas::{self, Signer};
 use http::server;
 use net::http::{Request, Response};
 
@@ -36,18 +42,20 @@ pub enum Event {
 }
 
 pub struct Session {
-    signer: Signer,
+    /// What admits each request; every request where it is handed none.
+    admit: Option<Arc<dyn Admit>>,
     hubs: BTreeMap<String, Vec<Taken>>,
     next: u64,
     timeout: Option<Duration>,
 }
 
 impl Session {
-    /// Answer requests whose token `policy` made with `key`.
+    /// Answer the requests `admit` admits, each by the mechanism its
+    /// `Authorization` names; every request where it is handed none.
     #[must_use]
-    pub fn new(policy: &str, key: &str) -> Self {
+    pub fn new(admit: Option<Arc<dyn Admit>>) -> Self {
         Self {
-            signer: Signer::new(policy, key),
+            admit,
             hubs: BTreeMap::new(),
             next: 1,
             timeout: None,
@@ -91,10 +99,11 @@ impl Session {
     }
 
     fn answer(&mut self, request: &Request) -> (Event, Response) {
-        let token = match self.signer.verify(request, sas::now()) {
-            Ok(token) => token,
-            Err(failure) => return refused(401, &failure.message),
-        };
+        if let Some(admit) = &self.admit
+            && let Err(failure) = azure::signing::admitted(admit.as_ref(), request)
+        {
+            return refused(401, &failure.message);
+        }
         let path = request.path.strip_prefix('/').unwrap_or(&request.path);
         let Some(target) = path.strip_suffix("/messages") else {
             return refused(404, "40400: Not a hub's messages");
@@ -115,8 +124,8 @@ impl Session {
         let sequence = self.next;
         self.next += 1;
         let origin = format!(
-            "{}/{hub}/partitions/{partition}#{sequence}",
-            token.namespace()
+            "http://{}/{hub}/partitions/{partition}#{sequence}",
+            request.header_value("host").unwrap_or_default()
         );
         let event = Taken::new(origin, request.body.clone());
         self.hubs
@@ -150,20 +159,26 @@ fn refused(status: u16, detail: &str) -> (Event, Response) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use azure::signing::SAS;
+    use std::assert_matches;
 
-    const RESOURCE: &str = "http://ns.local/telemetry";
+    /// `method` on `path` as the stand-in signs it with `key`: the token is
+    /// its mechanism's module's to test, the framing this crate's
+    /// (ADR-0068).
+    fn signed_with(method: &str, path: &str, key: &str) -> Request {
+        Request::new(method, path)
+            .header("Host", "ns.local")
+            .header("Authorization", &format!("SharedAccessSignature {key}"))
+    }
 
     fn signed(method: &str, path: &str) -> Request {
-        Signer::new("policy", "secret").sign(
-            Request::new(method, path).header("Host", "ns.local"),
-            RESOURCE,
-            sas::now() + 60,
-        )
+        signed_with(method, path, "secret")
     }
 
     #[test]
     fn a_session_deals_events_round_the_partitions_and_refuses_what_is_not_one() {
-        let mut session = Session::new("policy", "secret");
+        let admit = http::fixture::admitting(SAS[0], "policy", "secret");
+        let mut session = Session::new(Some(admit));
         for expected in 0..=PARTITIONS {
             let (event, response) =
                 session.answer(&signed("POST", "/telemetry/messages").body(b"e"));
@@ -206,15 +221,18 @@ mod tests {
             (event, response.status),
             (Event::Refused("40000".to_string()), 413)
         );
-        let wrong = Signer::new("policy", "wrong").sign(
-            Request::new("POST", "/telemetry/messages"),
-            RESOURCE,
-            sas::now() + 60,
-        );
+        let wrong = signed_with("POST", "/telemetry/messages", "wrong");
         let (event, response) = session.answer(&wrong);
-        assert_eq!(
-            (event, response.status),
-            (Event::Refused("40103".to_string()), 401)
+        assert_eq!(response.status, 401);
+        assert_matches!(event, Event::Refused(why) if why.contains("policy's secret"));
+        let unsigned = Request::new("POST", "/telemetry/messages").header("Host", "ns.local");
+        let (_, response) = session.answer(&unsigned);
+        assert_eq!(response.status, 401, "a request with no token");
+        let (event, _) = Session::new(None).answer(&unsigned.body(b"e"));
+        assert_matches!(
+            event,
+            Event::Sent(_),
+            "a session handed nothing to admit by takes every request"
         );
     }
 }

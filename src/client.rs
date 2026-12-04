@@ -8,14 +8,22 @@
 //! rather than letting the hub. The body is the event; the REST API
 //! documents `application/atom+xml;type=entry;charset=utf-8` as its
 //! content type and takes any bytes under it.
+//!
+//! Each request is signed by the identity the Location presents, its
+//! presenter the Shared Access Signature's module
+//! (xmip-core-authenticate-azure-sas, handed in by the build), through
+//! `http::signed`: the token names the hub's URL, its scope, and lives as
+//! long as that module says. Until 2026-12-04 the signer was `azure::sas`,
+//! both sides.
 
 use std::time::Duration;
 
+use transport::Presenting;
 use transport::error::Result;
 
 use azure::namespace;
-use azure::sas::{self, Signer};
 use http::endpoint::{Connections, Offer};
+use http::signed::Signer;
 use net::Endpoint;
 use net::http::{Request, Response};
 
@@ -34,15 +42,18 @@ pub struct Client {
 
 impl Client {
     /// Speak to the namespace at `endpoint` — `http://host:port` or
-    /// `https://host:port` — signing as `policy` with `key`.
+    /// `https://host:port` — as the shared access policy `policy`, each
+    /// request signed by the identity `presenting` holds, its secret read
+    /// as the request is made; unsigned where it is handed none.
     ///
     /// # Errors
     /// Where `endpoint` is not an HTTP URL.
-    pub fn new(endpoint: &str, policy: &str, key: &str) -> Result<Self> {
+    pub fn new(endpoint: &str, policy: &str, presenting: Option<Presenting>) -> Result<Self> {
+        let parsed = Endpoint::parse(endpoint)?;
         Ok(Self {
             namespace: endpoint.trim_end_matches('/').to_string(),
-            endpoint: Endpoint::parse(endpoint)?,
-            signer: Signer::new(policy, key),
+            signer: Signer::new(presenting, policy, &parsed, "azure-event-hubs"),
+            endpoint: parsed,
             timeout: None,
             connections: Connections::new(),
         })
@@ -73,7 +84,8 @@ impl Client {
     /// named and to whichever the hub chooses where none is.
     ///
     /// # Errors
-    /// Where the namespace refused or could not be reached.
+    /// Where the identity's presenter refused, or the namespace refused or
+    /// could not be reached.
     pub fn send(&self, hub: &str, partition: Option<&str>, bytes: &[u8]) -> Result<()> {
         let path = match partition {
             Some(partition) => format!("/{hub}/partitions/{partition}/messages"),
@@ -83,8 +95,8 @@ impl Client {
             .header("Content-Type", CONTENT_TYPE)
             .header("Host", &self.endpoint.authority())
             .body(bytes);
-        let expiry = sas::now() + sas::LIFETIME;
-        let signed = self.signer.sign(request, &self.resource(hub), expiry);
+        let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let signed = self.signer.sign(&self.resource(hub), request, length)?;
         let answer =
             self.connections
                 .exchange(&self.endpoint, self.timeout, Offer::Http11, &signed)?;
@@ -96,21 +108,34 @@ impl Client {
 mod tests {
     use super::*;
     use crate::session::{Event, Session};
+    use azure::signing::SAS;
+    use std::sync::Arc;
     use transport::Taken;
+    use transport::secured::Kept;
     use transport::socket;
+
+    /// The policy's key the Location's secret holds, presented by the
+    /// capability's stand-in, never the mechanism's module (ADR-0068).
+    fn presenting() -> (Presenting, String) {
+        let key = Kept::drawn();
+        let kept = Arc::new(Kept::default());
+        kept.set("partner-x.hubs", xcore::SecretKind::Password, &key);
+        (kept.presenting_in("partner-x.hubs", SAS), key)
+    }
 
     #[test]
     fn an_event_reaches_a_session_at_the_hub_or_at_one_of_its_partitions() {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
+        let (presenting, key) = presenting();
+        let admit = http::fixture::admitting(SAS[0], "policy", &key);
         let far_end = std::thread::spawn(move || {
-            let mut session =
-                Session::new("policy", "secret").timing_out_after(Duration::from_secs(2));
+            let mut session = Session::new(Some(admit)).timing_out_after(Duration::from_secs(2));
             let events: Vec<Event> = (0..3)
                 .map(|_| session.serve_one(&listener).expect("served"))
                 .collect();
             (session, events)
         });
-        let client = Client::new(&format!("http://{address}/"), "policy", "secret")
+        let client = Client::new(&format!("http://{address}/"), "policy", Some(presenting))
             .expect("endpoint")
             .timing_out_after(Duration::from_secs(2));
         client.send("telemetry", None, b"UNA:+.? '").expect("sent");
@@ -142,8 +167,8 @@ mod tests {
 
     #[test]
     fn a_missing_endpoint_is_retryable_and_a_malformed_one_is_not() {
-        let nobody = Client::new("http://127.0.0.1:1", "p", "k").expect("ok");
+        let nobody = Client::new("http://127.0.0.1:1", "p", None).expect("ok");
         assert!(nobody.send("h", None, b"x").expect_err("nobody").retryable);
-        assert!(Client::new("ns.local", "p", "k").is_err());
+        assert!(Client::new("ns.local", "p", None).is_err());
     }
 }

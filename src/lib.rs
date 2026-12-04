@@ -23,12 +23,19 @@
 //! session.rs   the far end a test or the System Tests run on loopback
 //! ```
 //!
-//! The endpoint and HTTP itself come from the http technology; the Shared
-//! Access Signature and the judgment of the namespace's answers from the
-//! Azure crate (ADR-0044). Until 2026-09-14 the last two came from the
-//! azure-service-bus technology, a sideways import the record forbids, and
-//! from the http technology until the owner's ruling of 2026-09-22: what
-//! Azure speaks is the Azure crate's to share.
+//! The endpoint and HTTP itself come from the http technology; the
+//! judgment of the namespace's answers from the Azure crate (ADR-0044).
+//! Until 2026-09-14 that came from the azure-service-bus technology, a
+//! sideways import the record forbids, and from the http technology until
+//! the owner's ruling of 2026-09-22: what Azure speaks is the Azure
+//! crate's to share.
+//!
+//! The Shared Access Signature is the identity's presenter's: the Location
+//! presents an identity, the build hands in the mechanism's module
+//! (xmip-core-authenticate-azure-sas), and the client signs through
+//! `http::signed`. The far end admits through what it is handed
+//! ([`EventHubsTransport::admitting`]), the same module behind the gates.
+//! Until 2026-12-04 the signer was `azure::sas`, both sides.
 //!
 //! An event is bytes — the body as it is, one mebibyte at most on the
 //! Standard tier: [`ceiling`]. Nothing is refused for its content, an
@@ -56,6 +63,8 @@ pub mod session;
 #[cfg(feature = "default")]
 use std::net::TcpListener;
 #[cfg(feature = "default")]
+use std::sync::Arc;
+#[cfg(feature = "default")]
 use std::time::Duration;
 
 #[cfg(feature = "default")]
@@ -71,7 +80,7 @@ use transport::error::{Result, TransportError, protocol_error};
 #[cfg(feature = "default")]
 use transport::loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback};
 #[cfg(feature = "default")]
-use transport::{ArrivalIdentity, listening::Listening, socket};
+use transport::{ArrivalIdentity, admit::Admit, listening::Listening, socket};
 #[cfg(feature = "default")]
 use transport::{Arrived, Configured, Directions, Transport};
 #[cfg(feature = "default")]
@@ -84,13 +93,12 @@ pub const fn ceiling() -> usize {
     1024 * 1024
 }
 
-/// What the loopback pair agrees on: one hub, one policy and its key.
+/// What the loopback pair agrees on: one hub and one policy, the request
+/// unsigned as the pair is handed no identity.
 #[cfg(feature = "default")]
 const LOOPBACK_HUB: &str = "telemetry";
 #[cfg(feature = "default")]
 const LOOPBACK_POLICY: &str = "RootManageSharedAccessKey";
-#[cfg(feature = "default")]
-const LOOPBACK_KEY: &str = "probe";
 
 #[cfg(feature = "default")]
 #[derive(Clone)]
@@ -99,16 +107,19 @@ pub struct EventHubsTransport {
     hub: String,
     partition: Option<String>,
     policy: String,
-    key: String,
     timeout: Option<Duration>,
     /// The connections kept to the service, shared by every client this
     /// makes.
     connections: Connections,
-    /// The secret a Location names, the key of the shared access policy
-    /// `policy` names, which a Shared Access Signature is made with, read
-    /// at each request (ADR-0019, amendment 2026-10-29; ADR-0015,
-    /// amendment 2026-11-25); `key` where it names none.
-    secret: Option<transport::Secured>,
+    /// The identity a Location presents, the key of the shared access
+    /// policy `policy` names, which its presenter makes a Shared Access
+    /// Signature with, read at each request (ADR-0019, amendment
+    /// 2026-10-29; ADR-0015, amendment 2026-11-25); unsigned where it
+    /// names none.
+    presenting: Option<transport::Presenting>,
+    /// What the far end admits a request by; every request where it is
+    /// handed none.
+    admit: Option<Arc<dyn Admit>>,
 }
 
 #[cfg(feature = "default")]
@@ -123,18 +134,25 @@ impl EventHubsTransport {
             hub: hub.to_string(),
             partition: None,
             policy: String::new(),
-            key: String::new(),
             timeout: None,
             connections: Connections::new(),
-            secret: None,
+            presenting: None,
+            admit: None,
         }
     }
 
-    /// Sign as this shared access policy with its key.
+    /// Sign as this shared access policy, its key the identity's.
     #[must_use]
-    pub fn with_policy(mut self, policy: &str, key: &str) -> Self {
+    pub fn with_policy(mut self, policy: &str) -> Self {
         self.policy = policy.to_string();
-        self.key = key.to_string();
+        self
+    }
+
+    /// Admit each request the far end takes by `admit`, the mechanism's
+    /// module behind the gates where the build links it.
+    #[must_use]
+    pub fn admitting(mut self, admit: Arc<dyn Admit>) -> Self {
+        self.admit = Some(admit);
         self
     }
 
@@ -146,16 +164,13 @@ impl EventHubsTransport {
         self
     }
 
-    /// The client this transport speaks through, signing with the policy's
-    /// key the Location's secret holds, read now, or this transport's own
-    /// where it names none.
+    /// The client this transport speaks through, each request signed by
+    /// the identity the Location presents; unsigned where it names none.
     ///
     /// # Errors
-    /// Where the endpoint is not an HTTP URL, or the secret is not set or
-    /// not a password.
+    /// Where the endpoint is not an HTTP URL.
     pub fn client(&self) -> Result<Client> {
-        let key = transport::secured::presented(self.secret.as_ref(), &self.key, self.name())?;
-        let client = Client::new(&self.endpoint, &self.policy, &key)?;
+        let client = Client::new(&self.endpoint, &self.policy, self.presenting.clone())?;
         let client = client.sharing(self.connections.clone());
         Ok(match self.timeout {
             Some(timeout) => client.timing_out_after(timeout),
@@ -163,11 +178,11 @@ impl EventHubsTransport {
         })
     }
 
-    /// A far end that holds this transport's policy and key, for a test or
-    /// the System Tests to run on loopback.
+    /// A far end that admits by what this transport is handed, for a test
+    /// or the System Tests to run on loopback.
     #[must_use]
     pub fn session(&self) -> Session {
-        let session = Session::new(&self.policy, &self.key);
+        let session = Session::new(self.admit.clone());
         match self.timeout {
             Some(timeout) => session.timing_out_after(timeout),
             None => session,
@@ -230,6 +245,13 @@ impl Configured for EventHubsTransport {
     const SETTINGS: &'static Settings = declaration::SETTINGS;
     const SCHEMES: &'static [&'static str] = declaration::SCHEMES;
 
+    /// Event Hubs takes a request's token in `Authorization`.
+    const FRAMES: &'static [transport::Frame] = azure::signing::FRAMES;
+
+    /// The Location's own secret is the policy's key, signing by Shared
+    /// Access Signature.
+    const OWN: &'static [transport::Form] = azure::signing::SAS;
+
     /// The hub and partition settings: the address names only the
     /// namespace.
     fn own_target(_address: &str) -> &str {
@@ -241,7 +263,7 @@ impl Configured for EventHubsTransport {
     }
 
     fn configured(address: &str, settings: &Read) -> Result<Self> {
-        // The policy's key is the Location's secret (`secured_by`).
+        // The policy's key is the Location's secret (`presenting`).
         let hub = settings.optional_text("hub").unwrap_or_default();
         let mut transport = Self::new(address, hub);
         if let Some(partition) = settings.optional_text("partition") {
@@ -253,11 +275,11 @@ impl Configured for EventHubsTransport {
         Ok(transport)
     }
 
-    /// The key of the policy `key_name` names, which the Location's secret
-    /// holds, read at each request. A Location naming a secret and no
-    /// `key_name` is refused (`azure::key_name::signing_as`).
-    fn secured_by(mut self, secret: transport::Secured) -> Result<Self> {
-        self.secret = Some(azure::key_name::signing_as(&self.policy, secret)?);
+    /// The identity the Location presents, the key of the policy
+    /// `key_name` names, read at each request. A Location naming a secret
+    /// and no `key_name` is refused (`azure::key_name::signing_as`).
+    fn presenting(mut self, presenting: transport::Presenting) -> Result<Self> {
+        self.presenting = Some(azure::key_name::signing_as(&self.policy, presenting)?);
         Ok(self)
     }
 
@@ -271,13 +293,12 @@ impl Configured for EventHubsTransport {
 
 #[cfg(feature = "default")]
 impl EventHubsTransport {
-    /// Both ends on this machine: an ephemeral local port, one policy and
-    /// key the far end expects and the near end signs with, the loopback
-    /// timeout.
+    /// Both ends on this machine: an ephemeral local port, one policy, no
+    /// identity and nothing to admit by, the loopback timeout.
     #[must_use]
     pub fn loopback() -> Self {
         Self::new("http://127.0.0.1:0", LOOPBACK_HUB)
-            .with_policy(LOOPBACK_POLICY, LOOPBACK_KEY)
+            .with_policy(LOOPBACK_POLICY)
             .timing_out_after(LOOPBACK_TIMEOUT)
     }
 }
@@ -319,13 +340,28 @@ impl Loopback for EventHubsTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use azure::signing::SAS;
     use transport::Taken;
+    use transport::secured::Kept;
     use xcore::settings::Applies;
 
-    fn node(endpoint: &str, key: &str) -> EventHubsTransport {
+    fn node(endpoint: &str) -> EventHubsTransport {
         EventHubsTransport::new(endpoint, "telemetry")
-            .with_policy("policy", key)
+            .with_policy("policy")
             .timing_out_after(Duration::from_secs(2))
+    }
+
+    /// The policy's key `key`, presented by the capability's stand-in:
+    /// what signs is its mechanism's module's (ADR-0068).
+    fn presenting(key: &str) -> transport::Presenting {
+        let kept = Arc::new(Kept::default());
+        kept.set("partner-x.hubs", xcore::SecretKind::Password, key);
+        kept.presenting_in("partner-x.hubs", SAS)
+    }
+
+    /// The far end's stand-in, admitting what is signed with `key`.
+    fn admitting(key: &str) -> Arc<dyn Admit> {
+        http::fixture::admitting(SAS[0], "policy", key)
     }
 
     #[test]
@@ -361,7 +397,10 @@ mod tests {
         );
         assert_eq!(sent.partition.as_deref(), Some("2"));
         assert_eq!(sent.timeout, Some(Duration::from_secs(5)));
-        assert!(sent.key.is_empty(), "the key is the Location's secret");
+        assert!(
+            sent.presenting.is_none(),
+            "the key is the Location's secret"
+        );
         let Err(refused) = EventHubsTransport::open(namespace, Applies::Send, &given[1..]) else {
             panic!("the hub is required");
         };
@@ -371,7 +410,11 @@ mod tests {
     #[test]
     fn what_is_sent_lands_on_the_hub_or_the_partition_the_target_names() {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
-        let near = node(&format!("http://{address}"), "secret").on_partition("2");
+        let near = node(&format!("http://{address}"))
+            .admitting(admitting("secret"))
+            .presenting(presenting("secret"))
+            .expect("presents")
+            .on_partition("2");
         let mut session = near.session();
         let far_end = std::thread::spawn(move || {
             let events: Vec<Event> = (0..3)
@@ -402,36 +445,37 @@ mod tests {
     }
 
     #[test]
-    fn a_wrong_key_is_refused_with_the_namespaces_own_status_and_subcode() {
+    fn a_wrong_key_is_refused_with_the_namespaces_own_status_and_the_reason() {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
-        let mut session = node("http://x", "secret").session();
+        let mut session = node("http://x").admitting(admitting("secret")).session();
         let far_end = std::thread::spawn(move || session.serve_one(&listener).expect("served"));
-        let failure = node(&format!("http://{address}"), "wrong")
+        let failure = node(&format!("http://{address}"))
+            .presenting(presenting("d3Jvbmc="))
+            .expect("presents")
             .send("", b"x")
             .expect_err("refused");
-        assert!(failure.message.contains("401 40103"), "{failure}");
+        assert!(failure.message.contains("401"), "{failure}");
         assert!(!failure.retryable);
-        assert_eq!(
-            far_end.join().expect("thread"),
-            Event::Refused("40103".to_string())
-        );
+        let Event::Refused(why) = far_end.join().expect("thread") else {
+            panic!("taken");
+        };
+        assert!(why.contains("policy's secret"), "{why}");
     }
 
     #[test]
     fn a_location_presents_the_key_of_the_policy_it_names_from_its_secret() {
-        use transport::secured::Kept;
         use xcore::settings::Given;
         let drawn = Kept::drawn();
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
-        let mut session = node("http://x", &drawn).session();
+        let mut session = node("http://x").admitting(admitting(&drawn)).session();
         let far_end = std::thread::spawn(move || session.serve_one(&listener).expect("served"));
         let text = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
         let endpoint = format!("http://{address}");
-        let kept = std::sync::Arc::new(Kept::default());
+        let kept = Arc::new(Kept::default());
         let unnamed = [text("hub", "telemetry")];
         let refused = EventHubsTransport::open(&endpoint, Applies::Send, &unnamed)
             .expect("built")
-            .secured_by(kept.secured("partner-x.hubs"))
+            .presenting(kept.presenting_in("partner-x.hubs", SAS))
             .err()
             .expect("a secret with no policy is refused");
         assert!(
@@ -442,7 +486,7 @@ mod tests {
         let near = EventHubsTransport::open(&endpoint, Applies::Send, &given)
             .expect("built")
             .timing_out_after(Duration::from_secs(2))
-            .secured_by(kept.secured("partner-x.hubs"))
+            .presenting(kept.presenting_in("partner-x.hubs", SAS))
             .expect("Event Hubs presents the policy's key");
         let unset = near.send("", b"x").expect_err("not set yet");
         assert!(
@@ -459,7 +503,7 @@ mod tests {
 
     #[test]
     fn a_hub_sends_only_and_says_that_reading_is_amqp() {
-        let near = node("http://127.0.0.1:1", "secret");
+        let near = node("http://127.0.0.1:1");
         assert!(near.claims().is_none());
         assert_eq!(near.name(), "azure-event-hubs");
         assert!(near.directions().sends() && !near.directions().receives());
@@ -472,7 +516,7 @@ mod tests {
                 .retryable
         );
         assert!(
-            !node("ns.local", "s")
+            !node("ns.local")
                 .send("", b"x")
                 .expect_err("no scheme")
                 .retryable
@@ -481,7 +525,7 @@ mod tests {
 
     #[test]
     fn what_is_over_the_ceiling_is_refused_before_the_wire_with_the_reason() {
-        let near = node("http://127.0.0.1:1", "secret");
+        let near = node("http://127.0.0.1:1");
         let over = vec![b'x'; ceiling() + 1];
         let failure = near.send("", &over).expect_err("over the ceiling");
         assert!(!failure.retryable);
