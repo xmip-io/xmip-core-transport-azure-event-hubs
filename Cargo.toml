@@ -3,7 +3,7 @@ name = "xmip-core-transport-azure-event-hubs"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transport-azure-event-hubs"
+repository = "https://github.com/xmip-io/xmip-core-transport-azure-event-hubs"
 description = "Azure Event Hubs transport: a Shared Access Signature over the REST API — send a Stream as one event to a hub or one of its partitions; reading is AMQP, and this transport says so — a hub is a Location. A xmip-core-transport technology."
 publish.workspace = true
 
