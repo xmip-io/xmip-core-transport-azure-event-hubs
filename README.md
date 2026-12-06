@@ -1,22 +1,37 @@
 # xmip-core-transport-azure-event-hubs
 
-Azure Event Hubs transport: a Shared Access Signature over the REST API — send a Stream as one event to a hub or one of its partitions; reading is AMQP, and this transport says so — a hub is a Location. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
+Azure Event Hubs over its Representational State Transfer (REST) interface: one Stream is one event, sent to a hub or to one of its partitions. A Send Location sends; the technology takes no receive, since Event Hubs hands events to a consumer over the Advanced Message Queuing Protocol (AMQP) 1.0 alone, and a receive answers with that reason. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 
-A Send Location sends to the hub, and the partition, its `hub` and `partition` settings name: it sends to the empty target (`Configured::own_target`, `transport::destination::OWN`), which it reads, through `transport::destination::named`, as those, its address naming only the namespace. A target naming another hub — `alarms`, `alarms/partitions/3` — still wins (ADR-0064, amendment 2026-11-10).
+A Location's address is the namespace's URL behind the scheme, `azure-event-hubs://https://<namespace>.servicebus.windows.net`. A Send Location sends to the hub, and the partition, its `hub` and `partition` settings name: it sends to the empty target (`Configured::own_target`, `transport::destination::OWN`), read through `transport::destination::named`. A target naming another hub, `alarms` or `alarms/partitions/3`, still wins (ADR-0064, amendment 2026-11-10).
 
-A Location signs under the shared access policy its `key_name` setting names, `RootManageSharedAccessKey` or one of its own, with the policy's key its `secret = "<name>"` names: a `password` secret kept in the Administration Database and never in configuration, read at each request, so a key set again reaches the next send without a restart (ADR-0019, amendment 2026-10-29; ADR-0015, amendment 2026-11-25). A Location naming a secret and no `key_name` is refused as the node starts: a Shared Access Signature names its policy.
+One event is one `POST …/messages`, or `POST …/partitions/<id>/messages` where a partition is named. The body goes as it is, gathered whole, one mebibyte at most (`ceiling`, the Standard tier's). A send carries no deduplication key, so it is at least once.
 
-The judgment of a namespace's answers, and the forms a Shared Access Signature goes out in, come from [xmip-core-transport-azure](https://github.com/xmip-io/xmip-core-transport-azure), where every Azure technology shares what Azure speaks over HTTP (ADR-0044, amendment 2026-09-24); HTTP itself comes from [xmip-core-transport-http](https://github.com/xmip-io/xmip-core-transport-http).
+The judgment of a namespace's answers comes from [xmip-core-transport-azure](https://github.com/xmip-io/xmip-core-transport-azure), which every Azure technology shares (ADR-0044, amendment 2026-09-24). HTTP, and the connections kept between requests (`http::endpoint::Connections`, HTTP/1.1), come from [xmip-core-transport-http](https://github.com/xmip-io/xmip-core-transport-http).
 
-The signature itself is the presenter's: a Location presents an identity, the build hands in the mechanism's module, xmip-core-authenticate-azure-sas, and the client signs each request through `http::signed`, the token naming the hub's URL. The far end a test or the System Tests run admits each request through what it is handed (`EventHubsTransport::admitting`), the same module behind the gates; handed nothing, it takes every request, as the loopback pair does. Until 2026-12-04 the signer was `azure::sas`, both sides.
+## Security
 
-Requests go on connections kept between them (`http::endpoint::Connections`, offering HTTP/1.1): the transport holds them and hands them to every client it makes, so a call costs one exchange and not a connect, a TLS handshake and a `Connection: close`, as it did until 2026-09-27.
-
-The namespace an origin names is the one the request's `Host` reaches; until 2026-12-04 it was read from the token (`azure::sas::Token::namespace`), and until 2026-09-28 this technology and Service Bus each cut a token's resource by hand.
+- **The wire.** No receive. A send is Xmip's Transport Layer Security (TLS) ([xmip-core-library-tls](https://github.com/xmip-io/xmip-core-library-tls), through the http technology's `tls` feature, which the service links) where the namespace's URL is `https://`; an `http://` one, a stand-in's, is in the clear.
+- **What it presents.** A Shared Access Signature in each request's `Authorization` header (`Configured::FRAMES`): the Location's own `secret` as the key of the shared access policy its `key_name` setting names (`Configured::OWN`), or its Party's identity (ADR-0019 clause 3).
+  - The token is made by [xmip-core-authenticate-azure-sas](https://github.com/xmip-io/xmip-core-authenticate-azure-sas), which the build hands in, through `http::signed`; it names the hub's URL. This crate links no mechanism (ADR-0068).
+  - The key is read at each request, so a key set again reaches the next send without a restart (ADR-0019, amendment 2026-10-29; ADR-0015, amendment 2026-11-25).
+  - A Location naming a secret and no `key_name` is refused as the node starts: a signature names its policy (`azure::key_name::signing_as`).
+  - The far end a test or the System Tests stand up (`Session`) admits each request through what it is handed (`EventHubsTransport::admitting`), the same module's inward side; handed nothing, it takes every request, as the loopback pair does.
+- **Not spoken yet.** Nothing open problem 278 lists for it.
 
 ## The declaration
 
-What a Location of this technology is configured with is two `const`s in its `declaration` module, `src/declaration.rs`, beside the code, which `Configured` reads (ADR-0064, amendment 2026-11-26): `declaration::SETTINGS`, `key_name`, `hub`, `partition` and `timeout`, and `SCHEMES`, `azure-event-hubs`; `key_name` is the Azure crate's, which this crate's declaration takes by that crate's own `declaration` feature. Built with its `declaration` feature alone (`--no-default-features --features declaration`), the crate is those and nothing more: its code and every crate the code is built on — the http technology, and with it TLS — are behind the default feature, and `tls`, which is code, turns the default on with it. So the library the surfaces load carries it without the code, through the gathering crate xmip-core-declaration (open problem 48), and the language server and the desktop suggest and check an Event Hubs Location's settings though no node in their process loaded the technology. `test/Declaration.Test.ps1` in the estate holds that the declaration builds nothing the transport capability does not.
+`src/declaration.rs` declares the settings and the scheme `azure-event-hubs`, which `Configured` reads; the crate builds with its `declaration` feature alone, as the capability's guide says: [The declaration](https://github.com/xmip-io/xmip-core-transport/blob/main/doc/adding-a-transport.md#the-declaration). `key_name` is the Azure crate's (`azure::key_name`), taken through that crate's own `declaration` feature.
+
+| setting | side | default | what it sets |
+| --- | --- | --- | --- |
+| `key_name` | send | optional | the shared access policy a signature is made under |
+| `hub` | send | required | the hub sent to by default |
+| `partition` | send | optional | a partition of the hub, else the hub's choice |
+| `timeout` | send | optional | how long a silent namespace is waited on, unbounded by default |
+
+## Not built yet
+
+- Receiving from a hub: AMQP 1.0, which no technology of the estate speaks (the amqp technology is AMQP 0-9-1; open problem 309).
 
 ## Verification
 

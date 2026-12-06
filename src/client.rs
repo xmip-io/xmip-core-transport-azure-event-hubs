@@ -2,7 +2,7 @@
 //! Shared Access Signature over one connection to the namespace.
 //!
 //! A hub is a path under the namespace — `https://ns.servicebus.windows.
-//! net/telemetry` in the cloud, `http://127.0.0.1:port/telemetry` for a
+//! net/telemetry` at Azure, `http://127.0.0.1:port/telemetry` for a
 //! stand-in — and one event is one `POST …/messages`, or `POST …/
 //! partitions/<id>/messages` where the Location chooses the partition
 //! rather than letting the hub. The body is the event; the REST API

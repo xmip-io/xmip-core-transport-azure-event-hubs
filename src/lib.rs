@@ -125,7 +125,7 @@ pub struct EventHubsTransport {
 #[cfg(feature = "default")]
 impl EventHubsTransport {
     /// Speak to the namespace at `endpoint` — `https://<ns>.servicebus.
-    /// windows.net` in the cloud, `http://host:port` for a stand-in —
+    /// windows.net` at Azure, `http://host:port` for a stand-in —
     /// about `hub`.
     #[must_use]
     pub fn new(endpoint: impl Into<String>, hub: &str) -> Self {
