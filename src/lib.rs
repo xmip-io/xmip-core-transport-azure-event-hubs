@@ -439,11 +439,7 @@ mod tests {
             .presenting(presenting("secret"))
             .expect("presents")
             .on_partition("2");
-        let mut session = near.session();
-        let far_end = std::thread::spawn(move || {
-            let events = Vec::from_fn(3, |_| session.serve_one(&listener).expect("served"));
-            (session, events)
-        });
+        let far_end = http::fixture::serving(near.session(), listener, 3, Session::serve_one);
         near.send("", b"UNA:+.? '").expect("its own partition");
         near.send("telemetry", b"").expect("the hub chooses");
         near.send("audit/partitions/1", &[0xff])
