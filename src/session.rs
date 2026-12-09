@@ -134,10 +134,14 @@ impl Session {
             request.header_value("host").unwrap_or_default()
         );
         let event = Taken::new(origin, request.body.clone());
-        self.hubs
-            .entry(hub.to_string())
-            .or_default()
-            .push(event.clone());
+        let kept = event.clone();
+        // The hub's name is copied once, on its first event.
+        match self.hubs.get_mut(hub) {
+            Some(events) => events.push(kept),
+            None => {
+                self.hubs.insert(hub.to_string(), vec![kept]);
+            }
+        }
         (Event::Sent(event), Response::new(201))
     }
 
