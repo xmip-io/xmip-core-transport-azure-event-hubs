@@ -19,7 +19,7 @@
 use std::time::Duration;
 
 use transport::Presenting;
-use transport::error::Result;
+use transport::error::{Result, protocol_error};
 
 use azure::namespace;
 use http::endpoint::{Connections, Offer};
@@ -30,6 +30,7 @@ use net::http::{Request, Response};
 /// The content type the REST API documents for one event.
 pub const CONTENT_TYPE: &str = "application/atom+xml;type=entry;charset=utf-8";
 
+#[derive(Debug)]
 pub struct Client {
     namespace: String,
     endpoint: Endpoint,
@@ -95,7 +96,8 @@ impl Client {
             .header("Content-Type", CONTENT_TYPE)
             .header("Host", &self.endpoint.authority())
             .body(bytes);
-        let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let length = u64::try_from(bytes.len())
+            .map_err(|over| protocol_error(format!("an event a u64 cannot count: {over}")))?;
         let signed = self.signer.sign(&self.resource(hub), request, length)?;
         let answer =
             self.connections
@@ -109,6 +111,7 @@ mod tests {
     use super::*;
     use crate::session::{Event, Session};
     use azure::signing::SAS;
+    use std::assert_matches;
     use std::sync::Arc;
     use transport::Taken;
     use transport::secured::Kept;
@@ -130,9 +133,7 @@ mod tests {
         let admit = http::fixture::admitting(SAS[0], "policy", &key);
         let far_end = std::thread::spawn(move || {
             let mut session = Session::new(Some(admit)).timing_out_after(Duration::from_secs(2));
-            let events: Vec<Event> = (0..3)
-                .map(|_| session.serve_one(&listener).expect("served"))
-                .collect();
+            let events = Vec::from_fn(3, |_| session.serve_one(&listener).expect("served"));
             (session, events)
         });
         let client = Client::new(&format!("http://{address}/"), "policy", Some(presenting))
@@ -169,6 +170,6 @@ mod tests {
     fn a_missing_endpoint_is_retryable_and_a_malformed_one_is_not() {
         let nobody = Client::new("http://127.0.0.1:1", "p", None).expect("ok");
         assert!(nobody.send("h", None, b"x").expect_err("nobody").retryable);
-        assert!(Client::new("ns.local", "p", None).is_err());
+        assert_matches!(Client::new("ns.local", "p", None), Err(_));
     }
 }

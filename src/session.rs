@@ -49,6 +49,18 @@ pub struct Session {
     timeout: Option<Duration>,
 }
 
+/// What admits each request has nothing to show but that it is there.
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("admitting", &self.admit.is_some())
+            .field("hubs", &self.hubs.len())
+            .field("next", &self.next)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Session {
     /// Answer the requests `admit` admits, each by the mechanism its
     /// `Authorization` names; every request where it is handed none.
@@ -92,7 +104,7 @@ impl Session {
     pub fn serve_one(&mut self, listener: &TcpListener) -> Result<Event> {
         // A far end holds no Clock: its one request counts on the
         // operating system's.
-        let clock = std::sync::Arc::new(xcore::SystemClock);
+        let clock = Arc::new(xcore::SystemClock);
         server::serve_one(listener, self.timeout, clock, |request| {
             self.answer(request)
         })
@@ -104,16 +116,15 @@ impl Session {
         {
             return refused(401, &failure.message);
         }
-        let path = request.path.strip_prefix('/').unwrap_or(&request.path);
+        let path = request.path.trim_prefix('/');
         let Some(target) = path.strip_suffix("/messages") else {
             return refused(404, "40400: Not a hub's messages");
         };
         if request.method != "POST" {
             return refused(405, "40500: An event is sent, nothing else");
         }
-        let (hub, partition) = match self.place(target) {
-            Ok(placed) => placed,
-            Err(detail) => return refused(404, detail),
+        let Some((hub, partition)) = self.place(target) else {
+            return refused(404, "40400: No such partition");
         };
         if request.body.len() > ceiling() {
             return refused(
@@ -122,7 +133,7 @@ impl Session {
             );
         }
         let sequence = self.next;
-        self.next += 1;
+        self.next = self.next.saturating_add(1);
         let origin = format!(
             "http://{}/{hub}/partitions/{partition}#{sequence}",
             request.header_value("host").unwrap_or_default()
@@ -136,16 +147,22 @@ impl Session {
     }
 
     /// The hub and partition `target` names — the partition the target
-    /// chose where it chose one, the next in turn where it did not.
-    fn place<'a>(&self, target: &'a str) -> std::result::Result<(&'a str, u32), &'static str> {
+    /// chose where it chose one, the next in turn where it did not; none
+    /// where it names a partition the hub does not have.
+    fn place<'a>(&self, target: &'a str) -> Option<(&'a str, u32)> {
         let Some((hub, partition)) = target.split_once("/partitions/") else {
-            let dealt = u32::try_from((self.next - 1) % u64::from(PARTITIONS));
-            return Ok((target, dealt.unwrap_or(0)));
+            let dealt = self
+                .next
+                .saturating_sub(1)
+                .checked_rem(u64::from(PARTITIONS))
+                .and_then(|dealt| u32::try_from(dealt).ok());
+            return Some((target, dealt.unwrap_or(0)));
         };
-        match partition.parse::<u32>() {
-            Ok(partition) if partition < PARTITIONS => Ok((hub, partition)),
-            _ => Err("40400: No such partition"),
-        }
+        partition
+            .parse::<u32>()
+            .ok()
+            .filter(|partition| *partition < PARTITIONS)
+            .map(|partition| (hub, partition))
     }
 }
 

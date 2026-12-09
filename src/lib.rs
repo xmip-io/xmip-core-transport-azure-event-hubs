@@ -1,4 +1,13 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        reason = "reads bytes a Party sent: a length or offset that does not fit is refused, \
+                  never a panic; a test indexes what it checked, and its panic is its failure"
+    )
+)]
 
 //! Streams that travel as events into an Event Hub. One event is one
 //! Stream, the partition it landed on and its sequence number kept beside
@@ -120,6 +129,23 @@ pub struct EventHubsTransport {
     /// What the far end admits a request by; every request where it is
     /// handed none.
     admit: Option<Arc<dyn Admit>>,
+}
+
+/// What admits each request has nothing to show but that it is there.
+#[cfg(feature = "default")]
+impl std::fmt::Debug for EventHubsTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EventHubsTransport")
+            .field("endpoint", &self.endpoint)
+            .field("hub", &self.hub)
+            .field("partition", &self.partition)
+            .field("policy", &self.policy)
+            .field("timeout", &self.timeout)
+            .field("connections", &self.connections)
+            .field("presenting", &self.presenting)
+            .field("admitting", &self.admit.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(feature = "default")]
@@ -285,7 +311,7 @@ impl Configured for EventHubsTransport {
 
     /// The connections its clients share, an HTTP/2 one's frames in a span
     /// counted on `clock`, its node's (ADR-0068, amendment 2026-11-16).
-    fn timed_by(mut self, clock: &std::sync::Arc<dyn xcore::Clock>) -> Self {
+    fn timed_by(mut self, clock: &Arc<dyn xcore::Clock>) -> Self {
         self.connections = self.connections.timed_by(clock);
         self
     }
@@ -341,6 +367,7 @@ impl Loopback for EventHubsTransport {
 mod tests {
     use super::*;
     use azure::signing::SAS;
+    use std::assert_matches;
     use transport::Taken;
     use transport::secured::Kept;
     use xcore::settings::Applies;
@@ -397,10 +424,7 @@ mod tests {
         );
         assert_eq!(sent.partition.as_deref(), Some("2"));
         assert_eq!(sent.timeout, Some(Duration::from_secs(5)));
-        assert!(
-            sent.presenting.is_none(),
-            "the key is the Location's secret"
-        );
+        assert_matches!(sent.presenting, None, "the key is the Location's secret");
         let Err(refused) = EventHubsTransport::open(namespace, Applies::Send, &given[1..]) else {
             panic!("the hub is required");
         };
@@ -417,9 +441,7 @@ mod tests {
             .on_partition("2");
         let mut session = near.session();
         let far_end = std::thread::spawn(move || {
-            let events: Vec<Event> = (0..3)
-                .map(|_| session.serve_one(&listener).expect("served"))
-                .collect();
+            let events = Vec::from_fn(3, |_| session.serve_one(&listener).expect("served"));
             (session, events)
         });
         near.send("", b"UNA:+.? '").expect("its own partition");
@@ -476,8 +498,7 @@ mod tests {
         let refused = EventHubsTransport::open(&endpoint, Applies::Send, &unnamed)
             .expect("built")
             .presenting(kept.presenting_in("partner-x.hubs", SAS))
-            .err()
-            .expect("a secret with no policy is refused");
+            .expect_err("a secret with no policy is refused");
         assert!(
             !refused.retryable && refused.message.contains("\"key_name\""),
             "{refused}"
@@ -549,28 +570,16 @@ mod tests {
         );
         assert_eq!(loopback.name(), "azure-event-hubs");
         assert_eq!(loopback.ceiling(), Some(ceiling()));
-        assert!(loopback.refuses(&[0xff]).is_none());
-    }
-
-    /// The System Tests' edge payloads, written here so the crate does not
-    /// depend on them, and one at the brim.
-    fn edge_payloads() -> Vec<(&'static str, Vec<u8>)> {
-        vec![
-            ("empty", Vec::new()),
-            ("one byte", vec![0x2a]),
-            ("every byte", (0..=255).collect()),
-            ("nul run", vec![0; 512]),
-            ("high bytes", vec![0xff; 512]),
-            ("crlf storm", b"\r\n".repeat(400)),
-            ("the brim", vec![b'x'; ceiling()]),
-        ]
+        assert_matches!(loopback.refuses(&[0xff]), None);
     }
 
     #[test]
     fn the_loopback_returns_the_edge_payloads_whole_and_refuses_over_the_brim() {
         let loopback = EventHubsTransport::loopback();
-        for (name, payload) in edge_payloads() {
-            assert!(loopback.refuses(&payload).is_none(), "{name}");
+        let mut edges = transport::payload::edge_payloads();
+        edges.push(("the brim", vec![b'x'; ceiling()]));
+        for (name, payload) in edges {
+            assert_matches!(loopback.refuses(&payload), None, "{name}");
             let arrived = loopback.round(&payload).expect(name);
             assert_eq!(arrived.bytes, payload, "{name}");
         }
