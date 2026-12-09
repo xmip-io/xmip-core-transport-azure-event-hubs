@@ -366,10 +366,9 @@ mod tests {
 
     #[test]
     fn a_send_location_sends_to_its_hub_and_a_target_naming_another_wins() {
-        use xcore::settings::Given;
-        let text = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
+        use xcore::settings::given;
         let location = "azure-event-hubs://trade.servicebus.windows.net";
-        let given = [text("hub", "telemetry"), text("partition", "2")];
+        let given = [given("hub", "telemetry"), given("partition", "2")];
         let sent = EventHubsTransport::open(location, Applies::Send, &given).expect("built");
         let own = sent.resolve(EventHubsTransport::own_target(location));
         assert_eq!(own, ("telemetry", Some("2")));
@@ -378,17 +377,13 @@ mod tests {
 
     #[test]
     fn event_hubs_declares_its_settings_and_reads_through_them() {
-        use xcore::settings::Given;
-        assert_eq!(
-            EventHubsTransport::SETTINGS.problems(),
-            Vec::<String>::new()
-        );
-        let text = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
+        use xcore::settings::given;
+        EventHubsTransport::SETTINGS.assert_sound();
         let namespace = "https://trade.servicebus.windows.net";
         let given = [
-            text("hub", "telemetry"),
-            text("partition", "2"),
-            text("timeout", "5s"),
+            given("hub", "telemetry"),
+            given("partition", "2"),
+            given("timeout", "5s"),
         ];
         let sent = EventHubsTransport::open(namespace, Applies::Send, &given).expect("built");
         assert_eq!(
@@ -464,15 +459,14 @@ mod tests {
 
     #[test]
     fn a_location_presents_the_key_of_the_policy_it_names_from_its_secret() {
-        use xcore::settings::Given;
+        use xcore::settings::given;
         let drawn = Kept::drawn();
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
         let mut session = node("http://x").admitting(admitting(&drawn)).session();
         let far_end = std::thread::spawn(move || session.serve_one(&listener).expect("served"));
-        let text = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
         let endpoint = format!("http://{address}");
         let kept = Arc::new(Kept::default());
-        let unnamed = [text("hub", "telemetry")];
+        let unnamed = [given("hub", "telemetry")];
         let refused = EventHubsTransport::open(&endpoint, Applies::Send, &unnamed)
             .expect("built")
             .presenting(kept.presenting_in("partner-x.hubs", SAS))
@@ -482,7 +476,7 @@ mod tests {
             !refused.retryable && refused.message.contains("\"key_name\""),
             "{refused}"
         );
-        let given = [text("hub", "telemetry"), text("key_name", "policy")];
+        let given = [given("hub", "telemetry"), given("key_name", "policy")];
         let near = EventHubsTransport::open(&endpoint, Applies::Send, &given)
             .expect("built")
             .timing_out_after(Duration::from_secs(2))
