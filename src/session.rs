@@ -7,12 +7,12 @@
 //! the gates, where the build links it — and answers the one call the way
 //! the service does — 201 for an event, the XML error with its subcode,
 //! the mechanism's where it refused. It checks no token itself
-//! (`azure::signing::admitted`); until 2026-12-04 it verified one with
+//! (`azure::signing::refusing`); until 2026-12-04 it verified one with
 //! `azure::sas`. A hub here opens with [`PARTITIONS`] partitions as a new
 //! hub does; an event sent to the hub rather than to a partition is dealt
 //! round them in turn, which is what the service does where no partition
 //! key is given. The namespace an event's origin names is the one the
-//! request's `Host` reaches.
+//! request's `Host` reaches (`azure::namespace::origin`).
 
 use std::collections::BTreeMap;
 use std::net::TcpListener;
@@ -106,10 +106,8 @@ impl Session {
     }
 
     fn answer(&mut self, request: &Request) -> (Event, Response) {
-        if let Some(admit) = &self.admit
-            && let Err(failure) = azure::signing::admitted(admit.as_ref(), request)
-        {
-            return refused(401, &failure.message);
+        if let Some(why) = azure::signing::refusing(self.admit.as_deref(), request) {
+            return refused(401, &why);
         }
         let path = request.path.trim_prefix('/');
         let Some(target) = path.strip_suffix("/messages") else {
@@ -130,8 +128,8 @@ impl Session {
         let sequence = self.next;
         self.next = self.next.saturating_add(1);
         let origin = format!(
-            "http://{}/{hub}/partitions/{partition}#{sequence}",
-            request.header_value("host").unwrap_or_default()
+            "{}/partitions/{partition}#{sequence}",
+            namespace::origin(request, hub)
         );
         let event = Taken::new(origin, request.body.clone());
         let kept = event.clone();

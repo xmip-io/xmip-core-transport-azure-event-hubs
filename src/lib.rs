@@ -32,12 +32,14 @@
 //! session.rs   the far end a test or the System Tests run on loopback
 //! ```
 //!
-//! The endpoint and HTTP itself come from the http technology; the
-//! judgment of the namespace's answers from the Azure crate (ADR-0044).
-//! Until 2026-09-14 that came from the azure-service-bus technology, a
-//! sideways import the record forbids, and from the http technology until
-//! the owner's ruling of 2026-09-22: what Azure speaks is the Azure
-//! crate's to share.
+//! HTTP itself comes from the http technology; the namespace each event
+//! goes to, signed for its hub and its answer judged
+//! (`azure::namespace::Namespace`), from the Azure crate (ADR-0044).
+//! Until 2026-09-14 the judgment came from the azure-service-bus
+//! technology, a sideways import the record forbids, and from the http
+//! technology until the owner's ruling of 2026-09-22: what Azure speaks is
+//! the Azure crate's to share. Until 2026-12-10 the client held the
+//! namespace's URL, signer and connections itself.
 //!
 //! The Shared Access Signature is the identity's presenter's: the Location
 //! presents an identity, the build hands in the mechanism's module
@@ -77,6 +79,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(feature = "default")]
+use azure::namespace::Namespace;
+#[cfg(feature = "default")]
 pub use client::{CONTENT_TYPE, Client};
 #[cfg(feature = "default")]
 use http::endpoint::Connections;
@@ -102,12 +106,11 @@ pub const fn ceiling() -> usize {
     1024 * 1024
 }
 
-/// What the loopback pair agrees on: one hub and one policy, the request
-/// unsigned as the pair is handed no identity.
+/// What the loopback pair agrees on: one hub, under the policy a namespace
+/// is made with (`azure::key_name::ROOT_POLICY`), the request unsigned as
+/// the pair is handed no identity.
 #[cfg(feature = "default")]
 const LOOPBACK_HUB: &str = "telemetry";
-#[cfg(feature = "default")]
-const LOOPBACK_POLICY: &str = "RootManageSharedAccessKey";
 
 #[cfg(feature = "default")]
 #[derive(Clone)]
@@ -196,12 +199,13 @@ impl EventHubsTransport {
     /// # Errors
     /// Where the endpoint is not an HTTP URL.
     pub fn client(&self) -> Result<Client> {
-        let client = Client::new(&self.endpoint, &self.policy, self.presenting.clone())?;
-        let client = client.sharing(self.connections.clone());
-        Ok(match self.timeout {
-            Some(timeout) => client.timing_out_after(timeout),
-            None => client,
-        })
+        let presenting = self.presenting.clone();
+        let namespace = Namespace::new(client::SERVICE, &self.endpoint, &self.policy, presenting)?
+            .sharing(self.connections.clone());
+        Ok(Client::new(match self.timeout {
+            Some(timeout) => namespace.timing_out_after(timeout),
+            None => namespace,
+        }))
     }
 
     /// A far end that admits by what this transport is handed, for a test
@@ -324,7 +328,7 @@ impl EventHubsTransport {
     #[must_use]
     pub fn loopback() -> Self {
         Self::new("http://127.0.0.1:0", LOOPBACK_HUB)
-            .with_policy(LOOPBACK_POLICY)
+            .with_policy(azure::key_name::ROOT_POLICY)
             .timing_out_after(LOOPBACK_TIMEOUT)
     }
 }

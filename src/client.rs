@@ -1,5 +1,6 @@
 //! Xmip's side: the one call a Send Location makes, a request with a
-//! Shared Access Signature over one connection to the namespace.
+//! Shared Access Signature over one connection to the namespace, which the
+//! Azure crate's `azure::namespace::Namespace` sends and judges.
 //!
 //! A hub is a path under the namespace — `https://ns.servicebus.windows.
 //! net/telemetry` at Azure, `http://127.0.0.1:port/telemetry` for a
@@ -14,71 +15,36 @@
 //! (xmip-core-authenticate-azure-sas, handed in by the build), through
 //! `http::signed`: the token names the hub's URL, its scope, and lives as
 //! long as that module says. Until 2026-12-04 the signer was `azure::sas`,
-//! both sides.
+//! both sides. Until 2026-12-10 this client held the namespace's URL, the
+//! signer and the connections itself, as azure-service-bus's did.
 
-use std::time::Duration;
+use transport::error::Result;
 
-use transport::Presenting;
-use transport::error::{Result, protocol_error};
-
-use azure::namespace;
-use http::endpoint::{Connections, Offer};
-use http::signed::Signer;
-use net::Endpoint;
+use azure::namespace::{Namespace, Service};
 use net::http::{Request, Response};
 
 /// The content type the REST API documents for one event.
 pub const CONTENT_TYPE: &str = "application/atom+xml;type=entry;charset=utf-8";
 
+/// Event Hubs, as the signatures it carries and the failures it answers
+/// name it.
+pub const SERVICE: Service = Service {
+    technology: "azure-event-hubs",
+    name: "Event Hubs",
+};
+
+/// The call a Send Location makes to the hubs under its namespace.
 #[derive(Debug)]
 pub struct Client {
-    namespace: String,
-    endpoint: Endpoint,
-    signer: Signer,
-    timeout: Option<Duration>,
-    /// The connections kept to the service, shared with the transport
-    /// that made this client.
-    connections: Connections,
+    namespace: Namespace,
 }
 
 impl Client {
-    /// Speak to the namespace at `endpoint` — `http://host:port` or
-    /// `https://host:port` — as the shared access policy `policy`, each
-    /// request signed by the identity `presenting` holds, its secret read
-    /// as the request is made; unsigned where it is handed none.
-    ///
-    /// # Errors
-    /// Where `endpoint` is not an HTTP URL.
-    pub fn new(endpoint: &str, policy: &str, presenting: Option<Presenting>) -> Result<Self> {
-        let parsed = Endpoint::parse(endpoint)?;
-        Ok(Self {
-            namespace: endpoint.trim_end_matches('/').to_string(),
-            signer: Signer::new(presenting, policy, &parsed, "azure-event-hubs"),
-            endpoint: parsed,
-            timeout: None,
-            connections: Connections::new(),
-        })
-    }
-
-    /// Give up on an endpoint that stops answering after `timeout`.
+    /// Send to the hubs under `namespace`, which signs each request and
+    /// judges its answer.
     #[must_use]
-    pub const fn timing_out_after(mut self, timeout: Duration) -> Self {
-        self.timeout = Some(timeout);
-        self
-    }
-
-    /// Keep connections among `connections`, which the transport holds
-    /// across every client it makes.
-    #[must_use]
-    pub fn sharing(mut self, connections: Connections) -> Self {
-        self.connections = connections;
-        self
-    }
-
-    /// The resource a token for `hub` names: the hub's own URL.
-    #[must_use]
-    pub fn resource(&self, hub: &str) -> String {
-        format!("{}/{hub}", self.namespace)
+    pub const fn new(namespace: Namespace) -> Self {
+        Self { namespace }
     }
 
     /// Send `bytes` as one event to `hub`, to `partition` where one is
@@ -94,15 +60,8 @@ impl Client {
         };
         let request = Request::new("POST", path)
             .header("Content-Type", CONTENT_TYPE)
-            .header("Host", &self.endpoint.authority())
             .body(bytes);
-        let length = u64::try_from(bytes.len())
-            .map_err(|over| protocol_error(format!("an event a u64 cannot count: {over}")))?;
-        let signed = self.signer.sign(&self.resource(hub), request, length)?;
-        let answer =
-            self.connections
-                .exchange(&self.endpoint, self.timeout, Offer::Http11, &signed)?;
-        namespace::judge("Event Hubs", answer).map(|_: Response| ())
+        self.namespace.call(hub, request).map(|_: Response| ())
     }
 }
 
@@ -111,11 +70,10 @@ mod tests {
     use super::*;
     use crate::session::{Event, Session};
     use azure::signing::SAS;
-    use std::assert_matches;
     use std::sync::Arc;
-    use transport::Taken;
+    use std::time::Duration;
     use transport::secured::Kept;
-    use transport::socket;
+    use transport::{Presenting, Taken, socket};
 
     /// The policy's key the Location's secret holds, presented by the
     /// capability's stand-in, never the mechanism's module (ADR-0068).
@@ -133,9 +91,11 @@ mod tests {
         let admit = http::fixture::admitting(SAS[0], "policy", &key);
         let session = Session::new(Some(admit)).timing_out_after(Duration::from_secs(2));
         let far_end = http::fixture::serving(session, listener, 3, Session::serve_one);
-        let client = Client::new(&format!("http://{address}/"), "policy", Some(presenting))
+        let endpoint = format!("http://{address}/");
+        let namespace = Namespace::new(SERVICE, &endpoint, "policy", Some(presenting))
             .expect("endpoint")
             .timing_out_after(Duration::from_secs(2));
+        let client = Client::new(namespace);
         client.send("telemetry", None, b"UNA:+.? '").expect("sent");
         client
             .send("telemetry", Some("3"), &[0, 0xff, b'\n'])
@@ -157,16 +117,12 @@ mod tests {
             Event::Sent(Taken::new(format!("{base}/3#2"), vec![0, 0xff, b'\n']))
         );
         assert_eq!(events[2], Event::Refused("40400".to_string()));
-        assert_eq!(
-            client.resource("telemetry"),
-            format!("http://{address}/telemetry")
-        );
     }
 
     #[test]
-    fn a_missing_endpoint_is_retryable_and_a_malformed_one_is_not() {
-        let nobody = Client::new("http://127.0.0.1:1", "p", None).expect("ok");
+    fn a_missing_endpoint_is_retryable() {
+        let namespace = Namespace::new(SERVICE, "http://127.0.0.1:1", "p", None).expect("ok");
+        let nobody = Client::new(namespace);
         assert!(nobody.send("h", None, b"x").expect_err("nobody").retryable);
-        assert_matches!(Client::new("ns.local", "p", None), Err(_));
     }
 }
