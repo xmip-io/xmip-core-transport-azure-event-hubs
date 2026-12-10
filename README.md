@@ -6,7 +6,7 @@ A Location's address is the namespace's URL behind the scheme, `azure-event-hubs
 
 One event is one `POST …/messages`, or `POST …/partitions/<id>/messages` where a partition is named. The body goes as it is, gathered whole, one mebibyte at most (`ceiling`, the Standard tier's). A send carries no deduplication key, so it is at least once.
 
-The judgment of a namespace's answers comes from [xmip-core-transport-azure](https://github.com/xmip-io/xmip-core-transport-azure), which every Azure technology shares (ADR-0044, amendment 2026-09-24). HTTP, and the connections kept between requests (`http::endpoint::Connections`, HTTP/1.1), come from [xmip-core-transport-http](https://github.com/xmip-io/xmip-core-transport-http).
+The namespace each event goes to, its request signed for the hub's URL and its answer judged (`azure::namespace::Namespace`), comes from [xmip-core-transport-azure](https://github.com/xmip-io/xmip-core-transport-azure), which every Azure technology shares (ADR-0044, amendment 2026-09-24). HTTP, and the connections kept between requests (`http::endpoint::Connections`, HTTP/1.1), come from [xmip-core-transport-http](https://github.com/xmip-io/xmip-core-transport-http).
 
 ## Security
 

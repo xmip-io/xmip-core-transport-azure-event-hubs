@@ -7,12 +7,12 @@
 //! the gates, where the build links it — and answers the one call the way
 //! the service does — 201 for an event, the XML error with its subcode,
 //! the mechanism's where it refused. It checks no token itself
-//! (`azure::signing::admitted`); until 2026-12-04 it verified one with
+//! (`azure::signing::refusing`); until 2026-12-04 it verified one with
 //! `azure::sas`. A hub here opens with [`PARTITIONS`] partitions as a new
 //! hub does; an event sent to the hub rather than to a partition is dealt
 //! round them in turn, which is what the service does where no partition
 //! key is given. The namespace an event's origin names is the one the
-//! request's `Host` reaches.
+//! request's `Host` reaches (`azure::namespace::origin`).
 
 use std::collections::BTreeMap;
 use std::net::TcpListener;
@@ -47,6 +47,18 @@ pub struct Session {
     hubs: BTreeMap<String, Vec<Taken>>,
     next: u64,
     timeout: Option<Duration>,
+}
+
+/// What admits each request has nothing to show but that it is there.
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("admitting", &self.admit.is_some())
+            .field("hubs", &self.hubs.len())
+            .field("next", &self.next)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Session {
@@ -90,30 +102,22 @@ impl Session {
     /// # Errors
     /// Where the connection could not be accepted, broke, or sent nothing.
     pub fn serve_one(&mut self, listener: &TcpListener) -> Result<Event> {
-        // A far end holds no Clock: its one request counts on the
-        // operating system's.
-        let clock = std::sync::Arc::new(xcore::SystemClock);
-        server::serve_one(listener, self.timeout, clock, |request| {
-            self.answer(request)
-        })
+        server::serve_one_at_far_end(listener, self.timeout, |request| self.answer(request))
     }
 
     fn answer(&mut self, request: &Request) -> (Event, Response) {
-        if let Some(admit) = &self.admit
-            && let Err(failure) = azure::signing::admitted(admit.as_ref(), request)
-        {
-            return refused(401, &failure.message);
+        if let Some(why) = azure::signing::refusing(self.admit.as_deref(), request) {
+            return refused(401, &why);
         }
-        let path = request.path.strip_prefix('/').unwrap_or(&request.path);
+        let path = request.path.trim_prefix('/');
         let Some(target) = path.strip_suffix("/messages") else {
             return refused(404, "40400: Not a hub's messages");
         };
         if request.method != "POST" {
             return refused(405, "40500: An event is sent, nothing else");
         }
-        let (hub, partition) = match self.place(target) {
-            Ok(placed) => placed,
-            Err(detail) => return refused(404, detail),
+        let Some((hub, partition)) = self.place(target) else {
+            return refused(404, "40400: No such partition");
         };
         if request.body.len() > ceiling() {
             return refused(
@@ -122,30 +126,40 @@ impl Session {
             );
         }
         let sequence = self.next;
-        self.next += 1;
+        self.next = self.next.saturating_add(1);
         let origin = format!(
-            "http://{}/{hub}/partitions/{partition}#{sequence}",
-            request.header_value("host").unwrap_or_default()
+            "{}/partitions/{partition}#{sequence}",
+            namespace::origin(request, hub)
         );
         let event = Taken::new(origin, request.body.clone());
-        self.hubs
-            .entry(hub.to_string())
-            .or_default()
-            .push(event.clone());
+        let kept = event.clone();
+        // The hub's name is copied once, on its first event.
+        match self.hubs.get_mut(hub) {
+            Some(events) => events.push(kept),
+            None => {
+                self.hubs.insert(hub.to_string(), vec![kept]);
+            }
+        }
         (Event::Sent(event), Response::new(201))
     }
 
     /// The hub and partition `target` names — the partition the target
-    /// chose where it chose one, the next in turn where it did not.
-    fn place<'a>(&self, target: &'a str) -> std::result::Result<(&'a str, u32), &'static str> {
+    /// chose where it chose one, the next in turn where it did not; none
+    /// where it names a partition the hub does not have.
+    fn place<'a>(&self, target: &'a str) -> Option<(&'a str, u32)> {
         let Some((hub, partition)) = target.split_once("/partitions/") else {
-            let dealt = u32::try_from((self.next - 1) % u64::from(PARTITIONS));
-            return Ok((target, dealt.unwrap_or(0)));
+            let dealt = self
+                .next
+                .saturating_sub(1)
+                .checked_rem(u64::from(PARTITIONS))
+                .and_then(|dealt| u32::try_from(dealt).ok());
+            return Some((target, dealt.unwrap_or(0)));
         };
-        match partition.parse::<u32>() {
-            Ok(partition) if partition < PARTITIONS => Ok((hub, partition)),
-            _ => Err("40400: No such partition"),
-        }
+        partition
+            .parse::<u32>()
+            .ok()
+            .filter(|partition| *partition < PARTITIONS)
+            .map(|partition| (hub, partition))
     }
 }
 
