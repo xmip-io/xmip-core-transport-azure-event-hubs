@@ -20,15 +20,18 @@
 //! Shared Access Signature over plain HTTP/1.1 on a socket — `https://`
 //! with the `tls` feature, which is the http technology's TLS (ADR-0033).
 //!
-//! **Reading is AMQP.** Event Hubs hands events to a consumer over AMQP
-//! 1.0 and nothing else; the REST API sends and does not read. This
-//! transport says so: [`Transport::directions`] is send only, and
-//! [`Transport::receive`] answers with the reason rather than an empty
-//! vector, so a Receive Location configured on it learns at once what it
-//! has. The estate's amqp technology is where reading belongs.
+//! **Reading is AMQP 1.0** and nothing else, so a Receive Location reads one
+//! partition over a connection of its own ([`consumer::Consumer`]), let in by
+//! the same signature: one event a receive, in order, from after the place
+//! last accepted, which the runtime keeps with the Message
+//! ([`Transport::checkpoint_scope`]). A partition is never consumed, so
+//! nothing is acknowledged to the service.
 //!
 //! ```text
 //! client.rs    Xmip's side: send to the hub or to a partition
+//! consumer.rs  Xmip's side: a partition read over AMQP 1.0
+//! reading.rs   the place on it, and how a verdict moves it
+//! amqp.rs      AMQP 1.0: values, frames, messages
 //! session.rs   the far end a test or the System Tests run on loopback
 //! ```
 //!
@@ -54,7 +57,7 @@
 //!
 //! A hub is not an artifact anyone claims, so [`Transport::claims`]
 //! answers `None`. The origin URI is the partition's URL with the sequence
-//! number as its fragment. A send target is a hub name under this
+//! number as its fragment, sent or read. A send target is a hub name under this
 //! transport's namespace, `hub/partitions/<id>` for one of its partitions,
 //! or empty for this transport's own hub and partition.
 //!
@@ -65,14 +68,22 @@
 //! [`declaration`].
 
 #[cfg(feature = "default")]
+pub mod amqp;
+#[cfg(feature = "default")]
 pub mod client;
+#[cfg(feature = "default")]
+mod configured;
+#[cfg(feature = "default")]
+pub mod consumer;
 #[cfg(feature = "declaration")]
 pub mod declaration;
 #[cfg(feature = "default")]
+mod loopback;
+#[cfg(feature = "default")]
+mod reading;
+#[cfg(feature = "default")]
 pub mod session;
 
-#[cfg(feature = "default")]
-use std::net::TcpListener;
 #[cfg(feature = "default")]
 use std::sync::Arc;
 #[cfg(feature = "default")]
@@ -83,21 +94,21 @@ use azure::namespace::Namespace;
 #[cfg(feature = "default")]
 pub use client::{CONTENT_TYPE, Client};
 #[cfg(feature = "default")]
+use consumer::{Consumer, Partition, placed};
+#[cfg(feature = "default")]
 use http::endpoint::Connections;
 #[cfg(feature = "default")]
-use net::{Endpoint, ceiling};
+use net::ceiling;
 #[cfg(feature = "default")]
-pub use session::{Event, PARTITIONS, Session};
+use reading::Reading;
 #[cfg(feature = "default")]
-use transport::error::{Result, TransportError, protocol_error};
+pub use session::{Event, PARTITIONS, Served, Session};
 #[cfg(feature = "default")]
-use transport::loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback};
+use transport::admit::Admit;
 #[cfg(feature = "default")]
-use transport::{ArrivalIdentity, admit::Admit, listening::Listening, socket};
+use transport::error::{Result, TransportError};
 #[cfg(feature = "default")]
-use transport::{Arrived, Configured, Directions, Transport};
-#[cfg(feature = "default")]
-use xcore::settings::{Read, Settings};
+use transport::{Arrived, Directions, Headers, Transport};
 
 /// The largest event a Standard namespace carries: one mebibyte.
 #[cfg(feature = "default")]
@@ -118,11 +129,16 @@ pub struct EventHubsTransport {
     endpoint: String,
     hub: String,
     partition: Option<String>,
+    /// The consumer group a Receive Location reads its partition in.
+    consumer_group: String,
     policy: String,
     timeout: Option<Duration>,
     /// The connections kept to the service, shared by every client this
     /// makes.
     connections: Connections,
+    /// Where a Receive Location has read its partition to, and the
+    /// connection it reads on, shared by every clone.
+    reading: Reading,
     /// The identity a Location presents, the key of the shared access
     /// policy `policy` names, which its presenter makes a Shared Access
     /// Signature with, read at each request (ADR-0019, amendment
@@ -142,9 +158,11 @@ impl std::fmt::Debug for EventHubsTransport {
             .field("endpoint", &self.endpoint)
             .field("hub", &self.hub)
             .field("partition", &self.partition)
+            .field("consumer_group", &self.consumer_group)
             .field("policy", &self.policy)
             .field("timeout", &self.timeout)
             .field("connections", &self.connections)
+            .field("reading", &self.reading)
             .field("presenting", &self.presenting)
             .field("admitting", &self.admit.is_some())
             .finish_non_exhaustive()
@@ -162,9 +180,11 @@ impl EventHubsTransport {
             endpoint: endpoint.into(),
             hub: hub.to_string(),
             partition: None,
+            consumer_group: declaration::CONSUMER_GROUP.to_string(),
             policy: String::new(),
             timeout: None,
             connections: Connections::new(),
+            reading: Reading::default(),
             presenting: None,
             admit: None,
         }
@@ -186,11 +206,37 @@ impl EventHubsTransport {
     }
 
     /// Send to this partition of the hub rather than letting the hub
-    /// choose.
+    /// choose, and read it.
     #[must_use]
     pub fn on_partition(mut self, partition: &str) -> Self {
         self.partition = Some(partition.to_string());
         self
+    }
+
+    /// Read the partition in this consumer group.
+    #[must_use]
+    pub fn in_group(mut self, consumer_group: &str) -> Self {
+        self.consumer_group = consumer_group.to_string();
+        self
+    }
+
+    /// The partition a Receive Location reads.
+    ///
+    /// # Errors
+    /// Permanent, where none is named: a receive reads one, and one left
+    /// out would leave the events on every other unread and unsaid.
+    fn read_from(&self) -> Result<Partition> {
+        let id = self.partition.clone().ok_or_else(|| {
+            TransportError::permanent(
+                "a Receive Location reads one partition of its hub, which its \"partition\" \
+                 setting names, and none is named",
+            )
+        })?;
+        Ok(Partition {
+            hub: self.hub.clone(),
+            group: self.consumer_group.clone(),
+            id,
+        })
     }
 
     /// The client this transport speaks through, each request signed by
@@ -239,27 +285,69 @@ impl Transport for EventHubsTransport {
     }
 
     fn directions(&self) -> Directions {
-        Directions::SEND
+        Directions::BOTH
+    }
+
+    fn checkpoint_scope(&self) -> Option<Vec<String>> {
+        Some(vec![
+            "event-hubs".to_string(),
+            self.endpoint.clone(),
+            self.hub.clone(),
+            self.consumer_group.clone(),
+            self.partition.clone()?,
+        ])
+    }
+
+    fn restore_position(&self, position: &str) -> Result<()> {
+        self.reading.restore(placed(position)?);
+        Ok(())
     }
 
     fn arrivals(&self) -> transport::Arrivals {
-        transport::Arrivals::Unordered("it receives nothing: reading is AMQP, not built")
+        transport::Arrivals::Ordered("a place on a partition moves only contiguously")
     }
 
     fn waiting(&self) -> transport::Waiting {
-        transport::Waiting::Polled("a receive never returns anything: reading is AMQP")
+        transport::Waiting::Waits("the connection waits for the partition's next event")
     }
 
-    /// Never anything: reading a hub is AMQP, and this transport says so.
+    /// The next event after the last one accepted, the oldest held where
+    /// none has been, whole. A partition is never consumed: what a verdict
+    /// moves is this transport's own place — on
+    /// [`transport::Verdict::Accepted`] to the event; on `Refused` the
+    /// same, as a partition has no place to reject an event into; on
+    /// `Failed` nowhere, so the next receive reads the event again.
     fn receive_up_to(&self, _most: usize) -> Result<Vec<Arrived>> {
-        Err(TransportError::permanent(
-            "reading an Event Hub is AMQP 1.0, which the REST API does not speak; \
-             this transport sends, and the amqp technology reads",
-        ))
+        let partition = self.read_from()?;
+        let read = self.reading.next(|after| {
+            let identity = (self.policy.as_str(), self.presenting.clone());
+            Consumer::open(&self.endpoint, identity, &partition, after, self.timeout)
+        })?;
+        let Some(read) = read else {
+            return Ok(Vec::new());
+        };
+        let sequence = read.sequence.to_string();
+        let url = self.endpoint.trim_end_matches('/');
+        let (hub, id) = (&partition.hub, &partition.id);
+        let origin = format!("{url}/{hub}/partitions/{id}#{sequence}");
+        let acknowledgement = self.reading.acknowledgement(read.offset.clone());
+        Ok(vec![
+            Arrived::whole(origin, read.body, acknowledgement)
+                .with_position(read.offset)
+                .with_record(&["event-hubs", url, hub, id, &sequence])
+                .detected()
+                .with_headers(Headers::of("azure-event-hubs").text(read.said)),
+        ])
     }
 
     fn sending(&self) -> transport::Sending {
         transport::Sending::Gathered("one Event Hubs event carries the whole body")
+    }
+
+    fn taking(&self) -> transport::Taking {
+        transport::Taking::Whole(
+            "an event is put together from its frames before it is handed over",
+        )
     }
 
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
@@ -270,110 +358,16 @@ impl Transport for EventHubsTransport {
     }
 }
 
-#[cfg(feature = "default")]
-impl Configured for EventHubsTransport {
-    const SETTINGS: &'static Settings = declaration::SETTINGS;
-    const SCHEMES: &'static [&'static str] = declaration::SCHEMES;
-
-    /// Event Hubs takes a request's token in `Authorization`.
-    const FRAMES: &'static [transport::Frame] = azure::signing::FRAMES;
-
-    /// The Location's own secret is the policy's key, signing by Shared
-    /// Access Signature.
-    const OWN: &'static [transport::Form] = azure::signing::SAS;
-
-    /// The hub and partition settings: the address names only the
-    /// namespace.
-    fn own_target(_address: &str) -> &str {
-        transport::destination::OWN
-    }
-
-    fn timeout_kept(&mut self) -> Option<&mut dyn transport::configured::TimeoutKept> {
-        Some(&mut self.timeout)
-    }
-
-    fn configured(address: &str, settings: &Read) -> Result<Self> {
-        // The policy's key is the Location's secret (`presenting`).
-        let hub = settings.optional_text("hub").unwrap_or_default();
-        let mut transport = Self::new(address, hub);
-        if let Some(partition) = settings.optional_text("partition") {
-            transport = transport.on_partition(partition);
-        }
-        if let Some(policy) = settings.optional_text(azure::key_name::KEY_NAME) {
-            transport.policy = policy.to_string();
-        }
-        Ok(transport)
-    }
-
-    /// The identity the Location presents, the key of the policy
-    /// `key_name` names, read at each request. A Location naming a secret
-    /// and no `key_name` is refused (`azure::key_name::signing_as`).
-    fn presenting(mut self, presenting: transport::Presenting) -> Result<Self> {
-        self.presenting = Some(azure::key_name::signing_as(&self.policy, presenting)?);
-        Ok(self)
-    }
-
-    /// The connections its clients share, an HTTP/2 one's frames in a span
-    /// counted on `clock`, its node's (ADR-0068, amendment 2026-11-16).
-    fn timed_by(mut self, clock: &Arc<dyn xcore::Clock>) -> Self {
-        self.connections = self.connections.timed_by(clock);
-        self
-    }
-}
-
-#[cfg(feature = "default")]
-impl EventHubsTransport {
-    /// Both ends on this machine: an ephemeral local port, one policy, no
-    /// identity and nothing to admit by, the loopback timeout.
-    #[must_use]
-    pub fn loopback() -> Self {
-        Self::new("http://127.0.0.1:0", LOOPBACK_HUB)
-            .with_policy(azure::key_name::ROOT_POLICY)
-            .timing_out_after(LOOPBACK_TIMEOUT)
-    }
-}
-
-#[cfg(feature = "default")]
-impl Loopback for EventHubsTransport {
-    fn arrival_identity(&self) -> ArrivalIdentity {
-        ArrivalIdentity::Unnamed(
-            "this technology sends only: the amqp technology reads an Event Hub",
-        )
-    }
-
-    fn ceiling(&self) -> Option<usize> {
-        Some(ceiling())
-    }
-
-    fn far_end(&self) -> Result<Box<dyn FarEnd>> {
-        let mut session = self.session();
-        Ok(Box::new(Listening::new(
-            move |listener: &TcpListener| match session.serve_one(listener)? {
-                Event::Sent(arrived) => Ok(arrived),
-                Event::Refused(code) => Err(protocol_error(format!("the session refused: {code}"))),
-            },
-            socket::bind_tcp(&Endpoint::parse(&self.endpoint)?.address())?,
-        )))
-    }
-
-    /// Send the payload as one event, from a fresh near end signing as
-    /// this transport does, at the namespace on `address`.
-    fn send_to(&self, address: &str, payload: &[u8]) -> Result<()> {
-        let near = Self {
-            endpoint: format!("http://{address}"),
-            ..self.clone()
-        };
-        near.send("", payload)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use azure::signing::SAS;
     use std::assert_matches;
+    use transport::Configured;
     use transport::Taken;
+    use transport::loopback::Loopback;
     use transport::secured::Kept;
+    use transport::socket;
     use xcore::settings::Applies;
 
     fn node(endpoint: &str) -> EventHubsTransport {
@@ -517,14 +511,26 @@ mod tests {
     }
 
     #[test]
-    fn a_hub_sends_only_and_says_that_reading_is_amqp() {
+    fn a_hub_is_read_by_partition_and_one_not_named_is_refused() {
+        use xcore::settings::given;
         let near = node("http://127.0.0.1:1");
         assert!(near.claims().is_none());
         assert_eq!(near.name(), "azure-event-hubs");
-        assert!(near.directions().sends() && !near.directions().receives());
-        let reading = near.receive().expect_err("AMQP");
-        assert!(reading.message.contains("AMQP"), "{reading}");
-        assert!(!reading.retryable);
+        assert!(near.directions().sends() && near.directions().receives());
+        let named = [given("hub", "telemetry"), given("partition", "2")];
+        let namespace = "https://trade.servicebus.windows.net";
+        let built = EventHubsTransport::open(namespace, Applies::Receive, &named).expect("built");
+        assert_eq!(built.consumer_group, "$Default");
+        let refused = EventHubsTransport::open(namespace, Applies::Receive, &named[..1])
+            .expect_err("no partition");
+        assert!(!refused.retryable && refused.message.contains("\"partition\""));
+        assert!(
+            near.on_partition("0")
+                .receive()
+                .expect_err("nobody")
+                .retryable
+        );
+        let near = node("http://127.0.0.1:1");
         assert!(
             near.send("", b"x")
                 .expect_err("nothing listening")

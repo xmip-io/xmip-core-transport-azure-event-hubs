@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository = "https://github.com/xmip-io/xmip-core-transport-azure-event-hubs"
-description = "Azure Event Hubs transport: a Shared Access Signature over the REST API — send a Stream as one event to a hub or one of its partitions; reading is AMQP, and this transport says so — a hub is a Location. A xmip-core-transport technology."
+description = "Azure Event Hubs transport: a Shared Access Signature over the REST API — send a Stream as one event to a hub or one of its partitions, and read a partition over AMQP 1.0 — a hub is a Location. A xmip-core-transport technology."
 publish.workspace = true
 
 [lib]
@@ -23,6 +23,9 @@ xcore = { workspace = true }
 # (`http::server`), and TLS behind the `tls` feature — one TLS stack in the
 # estate, the http technology's (ADR-0033).
 http = { workspace = true, optional = true }
+# The random name a connection opens under, written in hexadecimal
+# (`codec::random`, `codec::hex`).
+codec = { workspace = true, optional = true }
 # HTTP/1.1 on the wire (`net::http`) and the URL an endpoint is
 # (`net::Endpoint`): the one codec every technology riding on HTTP calls.
 net = { workspace = true, optional = true }
@@ -50,7 +53,7 @@ http = { workspace = true, features = ["test-support"] }
 [features]
 # The code and its declaration: the transport guide's "The declaration",
 # module/core/capability/transport/doc/adding-a-transport.md.
-default = ["declaration", "azure/default", "dep:http", "dep:net"]
+default = ["declaration", "azure/default", "dep:codec", "dep:http", "dep:net"]
 # The declaration alone, the Azure crate's `key_name` among its settings.
 declaration = ["azure/declaration"]
 # HTTPS endpoints: the http technology's `tls`, off by default as there.

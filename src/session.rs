@@ -4,7 +4,7 @@
 //! Not Event Hubs. One session holds the events sent to every hub it is
 //! asked about in memory, by partition, admits every request through the
 //! [`Admit`] it is handed — the Shared Access Signature's module behind
-//! the gates, where the build links it — and answers the one call the way
+//! the gates, where the build links it — and answers a send the way
 //! the service does — 201 for an event, the XML error with its subcode,
 //! the mechanism's where it refused. It checks no token itself
 //! (`azure::signing::refusing`); until 2026-12-04 it verified one with
@@ -12,7 +12,10 @@
 //! hub does; an event sent to the hub rather than to a partition is dealt
 //! round them in turn, which is what the service does where no partition
 //! key is given. The namespace an event's origin names is the one the
-//! request's `Host` reaches (`azure::namespace::origin`).
+//! request's `Host` reaches (`azure::namespace::origin`). A consumer reads back what was sent
+//! over AMQP 1.0 ([`Session::serve_consumer`]).
+
+mod reading;
 
 use std::collections::BTreeMap;
 use std::net::TcpListener;
@@ -22,6 +25,8 @@ use std::time::Duration;
 use transport::Taken;
 use transport::admit::Admit;
 use transport::error::Result;
+
+pub use reading::Served;
 
 use crate::ceiling;
 use azure::namespace::{self, subcode};
@@ -47,6 +52,9 @@ pub struct Session {
     hubs: BTreeMap<String, Vec<Taken>>,
     next: u64,
     timeout: Option<Duration>,
+    /// Whether a consumer that has read what is held is let go, as the
+    /// service lets one go whose token is at its end.
+    ends: bool,
 }
 
 /// What admits each request has nothing to show but that it is there.
@@ -57,6 +65,7 @@ impl std::fmt::Debug for Session {
             .field("hubs", &self.hubs.len())
             .field("next", &self.next)
             .field("timeout", &self.timeout)
+            .field("ends", &self.ends)
             .finish_non_exhaustive()
     }
 }
@@ -71,7 +80,15 @@ impl Session {
             hubs: BTreeMap::new(),
             next: 1,
             timeout: None,
+            ends: false,
         }
+    }
+
+    /// Let a consumer go once it has read what is held.
+    #[must_use]
+    pub const fn ending(mut self) -> Self {
+        self.ends = true;
+        self
     }
 
     /// Give up on a client that stops mid-request after `timeout`.
