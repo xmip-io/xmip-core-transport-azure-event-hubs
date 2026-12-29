@@ -198,8 +198,11 @@ mod tests {
     /// (ADR-0068).
     fn signed_with(method: &str, path: &str, key: &str) -> Request {
         Request::new(method, path)
-            .header("Host", "ns.local")
-            .header("Authorization", &format!("SharedAccessSignature {key}"))
+            .header(codec::header::HOST, "ns.local")
+            .header(
+                codec::header::AUTHORIZATION,
+                &format!("SharedAccessSignature {key}"),
+            )
     }
 
     fn signed(method: &str, path: &str) -> Request {
@@ -256,7 +259,8 @@ mod tests {
         let (event, response) = session.answer(&wrong);
         assert_eq!(response.status, 401);
         assert_matches!(event, Event::Refused(why) if why.contains("policy's secret"));
-        let unsigned = Request::new("POST", "/telemetry/messages").header("Host", "ns.local");
+        let unsigned =
+            Request::new("POST", "/telemetry/messages").header(codec::header::HOST, "ns.local");
         let (_, response) = session.answer(&unsigned);
         assert_eq!(response.status, 401, "a request with no token");
         let (event, _) = Session::new(None).answer(&unsigned.body(b"e"));

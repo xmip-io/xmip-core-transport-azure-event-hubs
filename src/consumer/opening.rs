@@ -82,7 +82,9 @@ impl Consumer {
     pub(super) fn let_in(&mut self, signer: &Signer, host: &str, hub: &str) -> Result<()> {
         let resource = format!("amqps://{host}/{hub}");
         let request = signer.sign(&resource, Request::new("PUT", "/"), 0)?;
-        let token = request.header_value("authorization").unwrap_or_default();
+        let token = request
+            .header_value(codec::header::AUTHORIZATION)
+            .unwrap_or_default();
 
         let cbs = || Value::described(code::SOURCE, vec![Value::text(CBS)]);
         let node = |name| Value::described(code::TARGET, vec![Value::text(name)]);

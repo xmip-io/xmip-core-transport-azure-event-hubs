@@ -287,7 +287,7 @@ impl Serving<'_> {
             Body::Value(token) => token.as_str().unwrap_or_default(),
             Body::Data(_) => "",
         };
-        let request = Request::new("PUT", "/").header("Authorization", token);
+        let request = Request::new("PUT", "/").header(codec::header::AUTHORIZATION, token);
         let refused = if named("operation") == Some("put-token") && named("type") == Some(TOKEN) {
             azure::signing::refusing(self.session.admit.as_deref(), &request)
         } else {

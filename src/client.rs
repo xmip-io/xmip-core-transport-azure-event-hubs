@@ -59,7 +59,7 @@ impl Client {
             None => format!("/{hub}/messages"),
         };
         let request = Request::new("POST", path)
-            .header("Content-Type", CONTENT_TYPE)
+            .header(codec::header::CONTENT_TYPE, CONTENT_TYPE)
             .body(bytes);
         self.namespace.call(hub, request).map(|_: Response| ())
     }
