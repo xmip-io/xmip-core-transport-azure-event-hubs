@@ -70,6 +70,7 @@ mod tests {
     use super::*;
     use crate::session::{Event, Session};
     use azure::signing::SAS;
+    use http::endpoint::Connections;
     use std::sync::Arc;
     use std::time::Duration;
     use transport::secured::Kept;
@@ -89,12 +90,17 @@ mod tests {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
         let (presenting, key) = presenting();
         let admit = http::fixture::admitting(SAS[0], "policy", &key);
-        let session = Session::new(Some(admit)).timing_out_after(Duration::from_secs(2));
+        let session = Session::new(Some(admit)).timing_out_after(Some(Duration::from_secs(2)));
         let far_end = http::fixture::serving(session, listener, 3, Session::serve_one);
         let endpoint = format!("http://{address}/");
-        let namespace = Namespace::new(SERVICE, &endpoint, "policy", Some(presenting))
-            .expect("endpoint")
-            .timing_out_after(Duration::from_secs(2));
+        let namespace = Namespace::new(
+            SERVICE,
+            &endpoint,
+            "policy",
+            Some(presenting),
+            (&Connections::new(), Some(Duration::from_secs(2))),
+        )
+        .expect("endpoint");
         let client = Client::new(namespace);
         client.send("telemetry", None, b"UNA:+.? '").expect("sent");
         client
@@ -121,7 +127,14 @@ mod tests {
 
     #[test]
     fn a_missing_endpoint_is_retryable() {
-        let namespace = Namespace::new(SERVICE, "http://127.0.0.1:1", "p", None).expect("ok");
+        let namespace = Namespace::new(
+            SERVICE,
+            "http://127.0.0.1:1",
+            "p",
+            None,
+            (&Connections::new(), None),
+        )
+        .expect("ok");
         let nobody = Client::new(namespace);
         assert!(nobody.send("h", None, b"x").expect_err("nobody").retryable);
     }
